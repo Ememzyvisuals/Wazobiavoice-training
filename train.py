@@ -144,8 +144,17 @@ patches = [
     ('save_checkpoint(model, lora_layers, optimizer, epoch, global_step, avg_loss, CHECKPOINT_DIR)',
      'save_checkpoint(model, lora_layers, optimizer, EPOCH_OFFSET + epoch, global_step, avg_loss, CHECKPOINT_DIR)'),
 
+    # Tag save_checkpoint with an is_epoch_end flag so the end-of-epoch save
+    # gets a distinct filename (_epochend.pt). This lets the checkpoint
+    # watcher's cleanup keep every epoch-end checkpoint permanently (small:
+    # ~272MB each, only ~8-10 ever exist) while still pruning the frequent
+    # intra-epoch step checkpoints. Needed so epochs 8/9/10 can actually be
+    # merged and compared afterward instead of being deleted by cleanup.
+    ('def save_checkpoint(\n   model: ChatterboxMultilingualTTS,\n   lora_layers: Dict[str, LoRALayer],\n   optimizer: torch.optim.Optimizer,\n   epoch: int,\n   step: int,\n   loss: float,\n   checkpoint_dir: str,\n   is_best: bool = False,\n):\n   """Save training checkpoint"""\n   checkpoint_path = Path(checkpoint_dir) / f"checkpoint_epoch{epoch}_step{step}.pt"',
+     'def save_checkpoint(\n   model: ChatterboxMultilingualTTS,\n   lora_layers: Dict[str, LoRALayer],\n   optimizer: torch.optim.Optimizer,\n   epoch: int,\n   step: int,\n   loss: float,\n   checkpoint_dir: str,\n   is_best: bool = False,\n   is_epoch_end: bool = False,\n):\n   """Save training checkpoint"""\n   suffix = "_epochend" if is_epoch_end else ""\n   checkpoint_path = Path(checkpoint_dir) / f"checkpoint_epoch{epoch}_step{step}{suffix}.pt"'),
+
     ('save_checkpoint(model, lora_layers, optimizer, epoch, global_step, avg_val_loss, CHECKPOINT_DIR)',
-     'save_checkpoint(model, lora_layers, optimizer, EPOCH_OFFSET + epoch, global_step, avg_val_loss, CHECKPOINT_DIR)'),
+     'save_checkpoint(model, lora_layers, optimizer, EPOCH_OFFSET + epoch, global_step, avg_val_loss, CHECKPOINT_DIR, is_epoch_end=True)'),
 
     # Progress bar and log line: show true epoch number/total, not just this
     # session's local counter.
@@ -223,11 +232,19 @@ if has_merged:
     new_load  = 'ChatterboxMultilingualTTS.from_local("' + MERGED_DIR + '", device=DEVICE)'
 
     if old_load in src:
-        src = src.replace(old_load, new_load, 1)
+        # NOTE: count is intentionally unlimited (not the usual `,1`). lora.py
+        # calls ChatterboxMultilingualTTS.from_pretrained(device=DEVICE) TWICE
+        # -- once to load the training base, again at the end to build the
+        # model that gets the final LoRA merge baked into it. Patching only
+        # the first occurrence left the final merge silently starting from
+        # the ORIGINAL pretrained model instead of the resumed one, discarding
+        # all prior epochs' progress at merge time with no error or warning.
+        occurrences = src.count(old_load)
+        src = src.replace(old_load, new_load)
         with open(LORA_PY, 'w') as f:
             f.write(src)
         RESUME_FROM_LOCAL = True
-        print('lora.py patched to resume from merged model.')
+        print('lora.py patched to resume from merged model (' + str(occurrences) + ' call site(s) updated).')
     else:
         print('WARN: from_pretrained line not found — may already be patched.')
         RESUME_FROM_LOCAL = True
@@ -271,8 +288,11 @@ def checkpoint_watcher():
                     print('  Push fail:', basename, str(e)[:50])
                     continue
 
-                # Rolling cleanup: only for the per-step checkpoint sequence.
-                if basename.startswith('checkpoint_epoch'):
+                # Rolling cleanup: only for intra-epoch step checkpoints.
+                # Epoch-end checkpoints (_epochend.pt) are kept permanently --
+                # they're what per-epoch merge/comparison needs later, and
+                # there are only ever a handful of them (~272MB each).
+                if basename.startswith('checkpoint_epoch') and not basename.endswith('_epochend.pt'):
                     prev_local = last_pushed_ckpt['local']
                     prev_remote = last_pushed_ckpt['remote']
 
