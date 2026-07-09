@@ -11,6 +11,7 @@ Resumable: if metadata.csv already exists, this script exits immediately
 a full re-pull.
 """
 import os, sys, json, shutil
+import numpy as np
 from datasets import load_dataset, Audio as DsAudio
 from huggingface_hub import login, HfApi, create_repo
 
@@ -331,13 +332,9 @@ else:
         base = 'https://openslr.trmal.net/resources/70/'
         work_dir = WORKDIR + '/slr70_en_ng'
         os.makedirs(work_dir, exist_ok=True)
-        added = 0
-        for sex in ('female', 'male'):
-            # Each sex now gets its OWN try/except — a corrupt/truncated zip on
-            # one sex can no longer silently kill the other. This was the root
-            # cause of the "zero SLR70 clips" bug: one shared try/except around
-            # both sexes meant a raise on 'female' skipped 'male' too.
-            try:
+        try:
+            added = 0
+            for sex in ('female', 'male'):
                 print('  [' + label + '] --- ' + sex + ' ---')
                 import shutil as _shutil0
                 free_gb = _shutil0.disk_usage(WORKDIR).free // (1024**3)
@@ -350,15 +347,6 @@ else:
 
                 if not os.path.exists(tsv_path):
                     urllib.request.urlretrieve(base + 'line_index_' + sex + '.tsv', tsv_path)
-
-                # Integrity check BEFORE trusting an existing zip: a file that
-                # exists but fails zipfile.is_zipfile() is a partial/corrupt
-                # download left from a killed run — delete and re-fetch instead
-                # of assuming "exists = complete".
-                if os.path.exists(zip_path) and not zipfile.is_zipfile(zip_path):
-                    print('    existing zip is corrupt/truncated, deleting and re-downloading')
-                    os.remove(zip_path)
-
                 if not os.path.exists(zip_path):
                     print('    downloading en_ng_' + sex + '.zip ...')
                     last_pct = [-10]
@@ -371,10 +359,8 @@ else:
                             print('      ...download', pct, '%')
                     urllib.request.urlretrieve(base + 'en_ng_' + sex + '.zip', zip_path, reporthook=_report)
                     print('    download complete:', os.path.getsize(zip_path) // (1024*1024), 'MB')
-                    if not zipfile.is_zipfile(zip_path):
-                        raise RuntimeError('downloaded zip failed integrity check (truncated?)')
                 else:
-                    print('    zip already downloaded and verified, skipping fetch')
+                    print('    zip already downloaded, skipping fetch')
 
                 if not os.path.exists(extract_dir):
                     print('    extracting ...')
@@ -400,7 +386,6 @@ else:
 
                 wav_files = _glob.glob(extract_dir + '/**/*.wav', recursive=True)
                 print('    found', len(wav_files), 'wav files, exporting ...')
-                sex_added = 0
                 for i, wav_path in enumerate(wav_files):
                     if i > 0 and i % 500 == 0:
                         print('      ...scanned', i, 'files, added so far:', added)
@@ -412,7 +397,6 @@ else:
                         continue
                     if export_clip(wav_path, text, 'en', label):
                         added += 1
-                        sex_added += 1
 
                 # Free disk immediately after this sex's clips are exported —
                 # zip + extracted wavs are only needed transiently.
@@ -421,11 +405,11 @@ else:
                     os.remove(zip_path)
                 if os.path.exists(extract_dir):
                     _shutil.rmtree(extract_dir, ignore_errors=True)
-                print('    [' + label + '] ' + sex + ' done, added', sex_added, '- cleaned up raw download (' +
+                print('    [' + label + '] cleaned up ' + sex + ' raw download (' +
                       str(_shutil.disk_usage(WORKDIR).free // (1024**3)) + ' GB free)')
-            except Exception as e:
-                print('    [' + label + '] ' + sex + ' FAILED (continuing to next sex):', str(e)[:200])
-        print('[' + label + '] added:', added)
+            print('[' + label + '] added:', added)
+        except Exception as e:
+            print('[' + label + '] FAILED:', str(e)[:200])
 
     load_slr70_nigerian_english()
 

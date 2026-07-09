@@ -8,6 +8,14 @@ Run AFTER prepare_data.py has finished (metadata.csv must exist).
 
 Safe to re-run: it checks HF for a previous merged model and resumes from it
 if found (same behavior as the Kaggle notebook's session-resume cells).
+
+Epoch counting across sessions:
+  Resume works by loading the merged model as the new base -- there is no
+  persisted epoch counter inside the weights. So "EPOCHS" below is always
+  ADDITIONAL epochs for *this* run, not a total. True progress is tracked
+  separately in training_state.json on the HF repo and used to label
+  checkpoints/logs correctly (e.g. checkpoint_epoch3_step200.pt) even
+  though each session's local epoch loop always starts counting at 0.
 """
 import os, sys, json, shutil, threading, time, glob, subprocess
 import torch
@@ -35,6 +43,17 @@ LORA_PY        = WORKDIR + '/ft/lora.py'
 FIX_PY         = WORKDIR + '/ft/fix_merged_model.py'
 FT_DIR         = WORKDIR + '/ft'
 
+# ---- Single source of truth for this run's epoch count ----
+# Change ONLY this number to control how many epochs this session trains.
+# It is used both to patch lora.py's EPOCHS and to compute the new running
+# total written to training_state.json after a successful merge.
+EPOCHS_THIS_RUN = 8
+
+# Used only if training_state.json can't be found on HF but a merged model
+# already exists (i.e. the first run after adding this tracking). Update
+# this if you know the true epoch count some other way.
+EPOCH_OFFSET_FALLBACK = 2
+
 if not os.path.exists(META_CSV):
     print('ERROR:', META_CSV, 'not found -- run prepare_data.py first.')
     sys.exit(1)
@@ -50,10 +69,42 @@ print('Device:', DEVICE)
 os.environ.setdefault('CUDA_VISIBLE_DEVICES', '0')
 os.environ.setdefault('HIP_VISIBLE_DEVICES', '0')
 
+# ---- Check HF training history (one listing, reused everywhere below) ----
+print('Checking HF for training history...')
+try:
+    repo_files = list(list_repo_files(OUT_MODEL_ID, repo_type='model', token=HF_TOKEN))
+except Exception as e:
+    print('HF check failed:', str(e))
+    repo_files = []
+
+has_merged = any('merged_model/t3_mtl23ls_v2.safetensors' in f for f in repo_files)
+
+EPOCH_OFFSET = 0
+if 'training_state.json' in repo_files:
+    try:
+        state_dl = hf_hub_download(OUT_MODEL_ID, 'training_state.json', repo_type='model', token=HF_TOKEN)
+        with open(state_dl) as f:
+            state = json.load(f)
+        EPOCH_OFFSET = state.get('total_epochs_completed', EPOCH_OFFSET_FALLBACK)
+        print('Found training_state.json -> epochs already completed:', EPOCH_OFFSET)
+    except Exception as e:
+        print('training_state.json read failed:', str(e)[:80])
+        EPOCH_OFFSET = EPOCH_OFFSET_FALLBACK if has_merged else 0
+elif has_merged:
+    # Merged model predates this tracking system -- use the known fallback
+    # rather than silently mislabeling checkpoints as epoch 0-N again.
+    EPOCH_OFFSET = EPOCH_OFFSET_FALLBACK
+    print('Merged model exists but no training_state.json yet -- using fallback offset:', EPOCH_OFFSET)
+else:
+    print('No prior training found -- starting fresh, epoch offset 0')
+
+print('Epoch offset for this run:', EPOCH_OFFSET)
+print('This run adds', EPOCHS_THIS_RUN, 'epochs ->', EPOCH_OFFSET, '+', EPOCHS_THIS_RUN,
+      '=', EPOCH_OFFSET + EPOCHS_THIS_RUN, 'total after this run')
 
 # ---- Patch lora.py (from Cell 4) ----
 # Cell 4 — Patch lora.py with our config
-# All patch strings confirmed from the official README
+# All patch strings confirmed from the official README / source
 
 with open(LORA_PY, 'r', encoding='utf-8') as f:
     src = f.read()
@@ -65,12 +116,19 @@ patches = [
     ('AUDIO_DATA_DIR = "./audio_data"',
      'AUDIO_DATA_DIR = "' + DATA_DIR + '"'),
 
+    # Also injects EPOCH_OFFSET as a module-level constant in lora.py so the
+    # training loop, checkpoint saves, and logs below can reference it.
     ('CHECKPOINT_DIR = "checkpoints_lora"',
-     'CHECKPOINT_DIR = "' + CKPT_DIR + '"'),
+     'CHECKPOINT_DIR = "' + CKPT_DIR + '"\n'
+     'EPOCH_OFFSET = ' + str(EPOCH_OFFSET) + '  # epochs completed in prior sessions, injected by train.py'),
 
-    # Epochs: 2 per session (fits in 12h Kaggle GPU with dataset)
+    # Epochs THIS RUN adds on top of EPOCH_OFFSET. Single source of truth is
+    # EPOCHS_THIS_RUN near the top of train.py -- change it there, not here.
+    # The loop still runs range(EPOCHS) iterations; only the *labels*
+    # (checkpoint filenames, progress bar, log lines) get offset to show the
+    # true epoch count across sessions.
     ('EPOCHS = 50',
-     'EPOCHS = 2'),
+     'EPOCHS = ' + str(EPOCHS_THIS_RUN)),
 
     # Multi-language: read language_id from metadata row
     # README confirmed: change line 1079
@@ -80,6 +138,22 @@ patches = [
     # Audio length: cap at 30s (radio clips are 3-10s, filters outliers)
     ('MAX_AUDIO_LENGTH = 400.0',
      'MAX_AUDIO_LENGTH = 30.0'),
+
+    # Checkpoint filenames must reflect true epoch count across sessions,
+    # not just this session's local counter (which always starts at 0).
+    ('save_checkpoint(model, lora_layers, optimizer, epoch, global_step, avg_loss, CHECKPOINT_DIR)',
+     'save_checkpoint(model, lora_layers, optimizer, EPOCH_OFFSET + epoch, global_step, avg_loss, CHECKPOINT_DIR)'),
+
+    ('save_checkpoint(model, lora_layers, optimizer, epoch, global_step, avg_val_loss, CHECKPOINT_DIR)',
+     'save_checkpoint(model, lora_layers, optimizer, EPOCH_OFFSET + epoch, global_step, avg_val_loss, CHECKPOINT_DIR)'),
+
+    # Progress bar and log line: show true epoch number/total, not just this
+    # session's local counter.
+    ('desc=f"Epoch {epoch+1}/{EPOCHS}"',
+     'desc=f"Epoch {EPOCH_OFFSET+epoch+1}/{EPOCH_OFFSET+EPOCHS}"'),
+
+    ('print(f"Epoch {epoch+1} - Train Loss: {train_loss/train_steps:.4f}, Val Loss: {avg_val_loss:.4f}")',
+     'print(f"Epoch {EPOCH_OFFSET+epoch+1} - Train Loss: {train_loss/train_steps:.4f}, Val Loss: {avg_val_loss:.4f}")'),
 ]
 
 applied = 0
@@ -109,22 +183,12 @@ else:
     print('fix_merged_model.py — path already correct or uses variable.')
 
 # ---- Resume check (from Cell 5) ----
-# Cell 5 — Session resume: check HF for previous merged model
+# Cell 5 — Session resume: use previous merged model if found
+# (repo_files / has_merged were already computed above)
 # If found: download it + patch lora.py to load from_local (not from_pretrained)
 # This is the confirmed resume method from the README (line 741)
 
-print('Checking HF for previous merged model...')
 RESUME_FROM_LOCAL = False
-
-try:
-    repo_files = list(list_repo_files(
-        OUT_MODEL_ID, repo_type='model', token=HF_TOKEN
-    ))
-    # The key file that fix_merged_model.py creates
-    has_merged = any('t3_mtl23ls_v2.safetensors' in f for f in repo_files)
-except Exception as e:
-    print('HF check failed:', str(e))
-    has_merged = False
 
 if has_merged:
     print('Found merged model on HF — downloading...')
@@ -174,31 +238,65 @@ print('Resume from local:', RESUME_FROM_LOCAL)
 
 # ---- Checkpoint watcher (from Cell 6) ----
 # Cell 6 — Background checkpoint watcher
-# Pushes every new .pt file in CKPT_DIR to HF as it appears
-# Runs as daemon thread — stops when training finishes
-import threading, time, glob
-
+# Pushes every new .pt file in CKPT_DIR to HF as it appears.
+# Keeps only the LATEST per-step checkpoint (local + HF) so the repo doesn't
+# bloat over long runs, while still leaving one file available to resume
+# from if this session crashes mid-run. best_model.pt and
+# final_lora_adapter.pt are left alone -- they're deliberately-kept files,
+# not part of the rolling per-step sequence.
 STOP_WATCHER = threading.Event()
 pushed_files = set()
+last_pushed_ckpt = {'local': None, 'remote': None}
 
 def checkpoint_watcher():
     print('Watcher started — monitoring:', CKPT_DIR)
     while not STOP_WATCHER.is_set():
         try:
-            for ck in glob.glob(CKPT_DIR + '/*.pt'):
-                if ck not in pushed_files:
-                    try:
-                        upload_file(
-                            path_or_fileobj=ck,
-                            path_in_repo='checkpoints/' + os.path.basename(ck),
-                            repo_id=OUT_MODEL_ID,
-                            repo_type='model',
-                            token=HF_TOKEN,
-                        )
-                        pushed_files.add(ck)
-                        print('  Pushed:', os.path.basename(ck))
-                    except Exception as e:
-                        print('  Push fail:', os.path.basename(ck), str(e)[:50])
+            for ck in sorted(glob.glob(CKPT_DIR + '/*.pt'), key=os.path.getmtime):
+                if ck in pushed_files:
+                    continue
+                basename = os.path.basename(ck)
+                remote_path = 'checkpoints/' + basename
+                try:
+                    upload_file(
+                        path_or_fileobj=ck,
+                        path_in_repo=remote_path,
+                        repo_id=OUT_MODEL_ID,
+                        repo_type='model',
+                        token=HF_TOKEN,
+                    )
+                    pushed_files.add(ck)
+                    print('  Pushed:', basename)
+                except Exception as e:
+                    print('  Push fail:', basename, str(e)[:50])
+                    continue
+
+                # Rolling cleanup: only for the per-step checkpoint sequence.
+                if basename.startswith('checkpoint_epoch'):
+                    prev_local = last_pushed_ckpt['local']
+                    prev_remote = last_pushed_ckpt['remote']
+
+                    if prev_local and prev_local != ck and os.path.exists(prev_local):
+                        try:
+                            os.remove(prev_local)
+                            print('  Removed old local checkpoint:', os.path.basename(prev_local))
+                        except Exception as e:
+                            print('  Local cleanup fail:', str(e)[:50])
+
+                    if prev_remote and prev_remote != remote_path:
+                        try:
+                            api.delete_file(
+                                path_in_repo=prev_remote,
+                                repo_id=OUT_MODEL_ID,
+                                repo_type='model',
+                                token=HF_TOKEN,
+                            )
+                            print('  Removed old HF checkpoint:', prev_remote)
+                        except Exception as e:
+                            print('  HF cleanup fail:', str(e)[:50])
+
+                    last_pushed_ckpt['local'] = ck
+                    last_pushed_ckpt['remote'] = remote_path
         except Exception:
             pass
         time.sleep(90)
@@ -212,12 +310,12 @@ print('Watcher thread running.')
 # Runs on GPU 0 only (16GB T4 — sufficient for batch=1 LoRA r=32)
 # GPU 1 available for overflow
 # Output streams line-by-line so you see loss + step progress in real time
-import subprocess, sys
 
 print('Starting lora.py ...')
 print('Data dir:', DATA_DIR)
 print('Checkpoint dir:', CKPT_DIR)
 print('Resume from local:', RESUME_FROM_LOCAL)
+print('Epoch offset:', EPOCH_OFFSET, '| This run:', EPOCHS_THIS_RUN, 'epochs')
 print()
 
 env = {**os.environ, 'CUDA_VISIBLE_DEVICES': '0', 'HIP_VISIBLE_DEVICES': '0'}
@@ -249,7 +347,6 @@ print('Watcher stopped.')
 # Cell 8 — Run fix_merged_model.py + push merged model to HF
 # fix_merged_model.py converts t3_mtl23ls_v2.pt -> t3_mtl23ls_v2.safetensors
 # This is required for from_local() to work in the next session
-import subprocess, sys
 
 print('Running fix_merged_model.py ...')
 result = subprocess.run(
@@ -347,6 +444,23 @@ if all_present:
         token=HF_TOKEN,
     )
     print('Pushed -> https://huggingface.co/' + OUT_MODEL_ID)
+
+    # Push updated training_state.json so the NEXT session knows the true
+    # total epoch count (this is what makes checkpoint labeling and the
+    # progress bar correct across sessions, without relying on a fragile
+    # hardcoded fallback every time).
+    new_total = EPOCH_OFFSET + EPOCHS_THIS_RUN
+    state_path = os.path.join(WORKDIR, 'training_state.json')
+    with open(state_path, 'w') as f:
+        json.dump({'total_epochs_completed': new_total}, f, indent=2)
+    upload_file(
+        path_or_fileobj=state_path,
+        path_in_repo='training_state.json',
+        repo_id=OUT_MODEL_ID,
+        repo_type='model',
+        token=HF_TOKEN,
+    )
+    print('training_state.json updated -> total_epochs_completed =', new_total)
 else:
     print()
     print('Merged model incomplete — run Cell 9 anyway to test with checkpoints.')
